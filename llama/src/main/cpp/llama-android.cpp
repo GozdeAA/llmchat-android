@@ -1,41 +1,22 @@
 #include <android/log.h>
 #include <jni.h>
-#include <iomanip>
-#include <math.h>
+#include <algorithm>
 #include <string>
+#include <vector>
 #include <unistd.h>
 #include "llama.h"
 #include "common.h"
 
-// Write C++ code here.
-//
-// Do not forget to dynamically load the C++ library into your application.
-//
-// For instance,
-//
-// In MainActivity.java:
-//    static {
-//       System.loadLibrary("llama-android");
-//    }
-//
-// Or, in MainActivity.kt:
-//    companion object {
-//      init {
-//         System.loadLibrary("llama-android")
-//      }
-//    }
+// JNI bridge for com.bbsh.llamachat.helpers.LlamaBridge.
+// Written against the llama.cpp llama_batch_ext / llama_process API.
 
 #define TAG "llama-android.cpp"
 #define LOGi(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGe(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-jclass la_int_var;
-jmethodID la_int_var_value;
-jmethodID la_int_var_inc;
+static std::string cached_token_chars;
 
-std::string cached_token_chars;
-
-bool is_valid_utf8(const char * string) {
+static bool is_valid_utf8(const char * string) {
     if (!string) {
         return true;
     }
@@ -72,11 +53,25 @@ bool is_valid_utf8(const char * string) {
     return true;
 }
 
-static void log_callback(ggml_log_level level, const char * fmt, void * data) {
-    if (level == GGML_LOG_LEVEL_ERROR)     __android_log_print(ANDROID_LOG_ERROR, TAG, fmt, data);
-    else if (level == GGML_LOG_LEVEL_INFO) __android_log_print(ANDROID_LOG_INFO, TAG, fmt, data);
-    else if (level == GGML_LOG_LEVEL_WARN) __android_log_print(ANDROID_LOG_WARN, TAG, fmt, data);
-    else __android_log_print(ANDROID_LOG_DEFAULT, TAG, fmt, data);
+// `text` is already formatted; never pass it as a format string.
+static void log_callback(ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_ERROR)     __android_log_print(ANDROID_LOG_ERROR, TAG, "%s", text);
+    else if (level == GGML_LOG_LEVEL_INFO) __android_log_print(ANDROID_LOG_INFO, TAG, "%s", text);
+    else if (level == GGML_LOG_LEVEL_WARN) __android_log_print(ANDROID_LOG_WARN, TAG, "%s", text);
+    else __android_log_print(ANDROID_LOG_DEFAULT, TAG, "%s", text);
+}
+
+// Adds one token for sequence 0 at position `pos`. Returns its batch index, or < 0 if the batch is full.
+static int32_t batch_add(llama_batch_ext * batch, llama_token token, llama_pos pos, bool output) {
+    const int32_t idx = llama_batch_ext_add_token(batch, 0, token);
+    if (idx < 0) {
+        return idx;
+    }
+    llama_batch_ext_set_pos(batch, idx, &pos);
+    if (output) {
+        llama_batch_ext_set_output_logits(batch, idx, true);
+    }
+    return idx;
 }
 
 extern "C"
@@ -122,15 +117,16 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1context(JNIEnv *env, jobject, j
     llama_context_params ctx_params = llama_context_default_params();
 
     ctx_params.n_ctx           = 2048;
+    ctx_params.n_batch         = 512;
     ctx_params.n_threads       = n_threads;
     ctx_params.n_threads_batch = n_threads;
 
-    llama_context * context = llama_new_context_with_model(model, ctx_params);
+    llama_context * context = llama_init_from_model(model, ctx_params);
 
     if (!context) {
-        LOGe("llama_new_context_with_model() returned null)");
+        LOGe("llama_init_from_model() returned null");
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),
-                      "llama_new_context_with_model() returned null)");
+                      "llama_init_from_model() returned null");
         return 0;
     }
 
@@ -155,159 +151,22 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_log_1to_1android(JNIEnv *, jobject) 
     llama_log_set(log_callback, NULL);
 }
 
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_bbsh_llamachat_helpers_LlamaBridge_bench_1model(
-        JNIEnv *env,
-        jobject,
-        jlong context_pointer,
-        jlong model_pointer,
-        jlong batch_pointer,
-        jint pp,
-        jint tg,
-        jint pl,
-        jint nr
-        ) {
-    auto pp_avg = 0.0;
-    auto tg_avg = 0.0;
-    auto pp_std = 0.0;
-    auto tg_std = 0.0;
-
-    const auto context = reinterpret_cast<llama_context *>(context_pointer);
-    const auto model = reinterpret_cast<llama_model *>(model_pointer);
-    const auto batch = reinterpret_cast<llama_batch *>(batch_pointer);
-
-    const int n_ctx = llama_n_ctx(context);
-
-    LOGi("n_ctx = %d", n_ctx);
-
-    int i, j;
-    int nri;
-    for (nri = 0; nri < nr; nri++) {
-        LOGi("Benchmark prompt processing (pp)");
-
-        common_batch_clear(*batch);
-
-        const int n_tokens = pp;
-        for (i = 0; i < n_tokens; i++) {
-            common_batch_add(*batch, 0, i, { 0 }, false);
-        }
-
-        batch->logits[batch->n_tokens - 1] = true;
-        llama_kv_self_clear(context);
-
-        const auto t_pp_start = ggml_time_us();
-        if (llama_decode(context, *batch) != 0) {
-            LOGi("llama_decode() failed during prompt processing");
-        }
-        const auto t_pp_end = ggml_time_us();
-
-        // bench text generation
-
-        LOGi("Benchmark text generation (tg)");
-
-        llama_kv_self_clear(context);
-        const auto t_tg_start = ggml_time_us();
-        for (i = 0; i < tg; i++) {
-
-            common_batch_clear(*batch);
-            for (j = 0; j < pl; j++) {
-                common_batch_add(*batch, 0, i, { j }, true);
-            }
-
-            LOGi("llama_decode() text generation: %d", i);
-            if (llama_decode(context, *batch) != 0) {
-                LOGi("llama_decode() failed during text generation");
-            }
-        }
-
-        const auto t_tg_end = ggml_time_us();
-
-        llama_kv_self_clear(context);
-
-        const auto t_pp = double(t_pp_end - t_pp_start) / 1000000.0;
-        const auto t_tg = double(t_tg_end - t_tg_start) / 1000000.0;
-
-        const auto speed_pp = double(pp) / t_pp;
-        const auto speed_tg = double(pl * tg) / t_tg;
-
-        pp_avg += speed_pp;
-        tg_avg += speed_tg;
-
-        pp_std += speed_pp * speed_pp;
-        tg_std += speed_tg * speed_tg;
-
-        LOGi("pp %f t/s, tg %f t/s", speed_pp, speed_tg);
-    }
-
-    pp_avg /= double(nr);
-    tg_avg /= double(nr);
-
-    if (nr > 1) {
-        pp_std = sqrt(pp_std / double(nr - 1) - pp_avg * pp_avg * double(nr) / double(nr - 1));
-        tg_std = sqrt(tg_std / double(nr - 1) - tg_avg * tg_avg * double(nr) / double(nr - 1));
-    } else {
-        pp_std = 0;
-        tg_std = 0;
-    }
-
-    char model_desc[128];
-    llama_model_desc(model, model_desc, sizeof(model_desc));
-
-    const auto model_size     = double(llama_model_size(model)) / 1024.0 / 1024.0 / 1024.0;
-    const auto model_n_params = double(llama_model_n_params(model)) / 1e9;
-
-    const auto backend    = "(Android)"; // TODO: What should this be?
-
-    std::stringstream result;
-    result << std::setprecision(2);
-    result << "| model | size | params | backend | test | t/s |\n";
-    result << "| --- | --- | --- | --- | --- | --- |\n";
-    result << "| " << model_desc << " | " << model_size << "GiB | " << model_n_params << "B | " << backend << " | pp " << pp << " | " << pp_avg << " ± " << pp_std << " |\n";
-    result << "| " << model_desc << " | " << model_size << "GiB | " << model_n_params << "B | " << backend << " | tg " << tg << " | " << tg_avg << " ± " << tg_std << " |\n";
-
-    return env->NewStringUTF(result.str().c_str());
-}
-
+// The batch capacity is the context's n_batch.
 extern "C"
 JNIEXPORT jlong JNICALL
-Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1batch(JNIEnv *, jobject, jint n_tokens, jint embd, jint n_seq_max) {
-
-    // Source: Copy of llama.cpp:llama_batch_init but heap-allocated.
-
-    llama_batch *batch = new llama_batch {
-        0,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-    };
-
-    if (embd) {
-        batch->embd = (float *) malloc(sizeof(float) * n_tokens * embd);
-    } else {
-        batch->token = (llama_token *) malloc(sizeof(llama_token) * n_tokens);
+Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1batch(JNIEnv *env, jobject, jlong context_pointer) {
+    const auto context = reinterpret_cast<llama_context *>(context_pointer);
+    if (!context) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Context cannot be null");
+        return 0;
     }
-
-    batch->pos      = (llama_pos *)     malloc(sizeof(llama_pos)      * n_tokens);
-    batch->n_seq_id = (int32_t *)       malloc(sizeof(int32_t)        * n_tokens);
-    batch->seq_id   = (llama_seq_id **) malloc(sizeof(llama_seq_id *) * n_tokens);
-    for (int i = 0; i < n_tokens; ++i) {
-        batch->seq_id[i] = (llama_seq_id *) malloc(sizeof(llama_seq_id) * n_seq_max);
-    }
-    batch->logits   = (int8_t *)        malloc(sizeof(int8_t)         * n_tokens);
-
-    return reinterpret_cast<jlong>(batch);
+    return reinterpret_cast<jlong>(llama_batch_ext_init(context));
 }
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1batch(JNIEnv *, jobject, jlong batch_pointer) {
-    //llama_batch_free(*reinterpret_cast<llama_batch *>(batch_pointer));
-    const auto batch = reinterpret_cast<llama_batch *>(batch_pointer);
-    delete batch;
+    llama_batch_ext_free(reinterpret_cast<llama_batch_ext *>(batch_pointer));
 }
 
 extern "C"
@@ -339,6 +198,7 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_system_1info(JNIEnv *env, jobject) {
     return env->NewStringUTF(llama_print_system_info());
 }
 
+// Decodes the prompt (in chunks of n_batch) and returns its token count, or -1 on error.
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1init(
@@ -355,41 +215,46 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1init(
 
     const auto text = env->GetStringUTFChars(jtext, 0);
     const auto context = reinterpret_cast<llama_context *>(context_pointer);
-    const auto batch = reinterpret_cast<llama_batch *>(batch_pointer);
+    const auto batch = reinterpret_cast<llama_batch_ext *>(batch_pointer);
 
     bool parse_special = (format_chat == JNI_TRUE);
     const auto tokens_list = common_tokenize(context, text, true, parse_special);
-
-    auto n_ctx = llama_n_ctx(context);
-    auto n_kv_req = tokens_list.size() + n_len;
-
-    LOGi("n_len = %d, n_ctx = %d, n_kv_req = %d", n_len, n_ctx, n_kv_req);
-
-    if (n_kv_req > n_ctx) {
-        LOGe("error: n_kv_req > n_ctx, the required KV cache size is not big enough");
-    }
-
-    for (auto id : tokens_list) {
-        LOGi("token: `%s`-> %d ", common_token_to_piece(context, id).c_str(), id);
-    }
-
-    common_batch_clear(*batch);
-
-    // evaluate the initial prompt
-    for (auto i = 0; i < tokens_list.size(); i++) {
-        common_batch_add(*batch, tokens_list[i], i, { 0 }, false);
-    }
-
-    // llama_decode will output logits only for the last token of the prompt
-    batch->logits[batch->n_tokens - 1] = true;
-
-    if (llama_decode(context, *batch) != 0) {
-        LOGe("llama_decode() failed");
-    }
-
     env->ReleaseStringUTFChars(jtext, text);
 
-    return batch->n_tokens;
+    const int n_tokens = (int) tokens_list.size();
+    const int n_ctx    = (int) llama_n_ctx(context);
+    const int n_batch  = (int) llama_n_batch(context);
+
+    LOGi("n_len = %d, n_ctx = %d, n_prompt = %d", n_len, n_ctx, n_tokens);
+
+    if (n_tokens == 0) {
+        LOGe("completion_init(): empty prompt");
+        return -1;
+    }
+    if (n_tokens + n_len > n_ctx) {
+        LOGe("error: prompt + n_len (%d) > n_ctx (%d), the KV cache is not big enough", n_tokens + n_len, n_ctx);
+        return -1;
+    }
+
+    for (int start = 0; start < n_tokens; start += n_batch) {
+        const int end = std::min(start + n_batch, n_tokens);
+
+        llama_batch_ext_clear(batch);
+        for (int i = start; i < end; i++) {
+            // logits only for the last token of the prompt
+            if (batch_add(batch, tokens_list[i], i, i == n_tokens - 1) < 0) {
+                LOGe("completion_init(): batch is full");
+                return -1;
+            }
+        }
+
+        if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            LOGe("llama_process() failed for prompt tokens [%d, %d)", start, end);
+            return -1;
+        }
+    }
+
+    return n_tokens;
 }
 
 extern "C"
@@ -404,19 +269,21 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1loop(
         jobject intvar_ncur
 ) {
     const auto context = reinterpret_cast<llama_context *>(context_pointer);
-    const auto batch   = reinterpret_cast<llama_batch   *>(batch_pointer);
+    const auto batch   = reinterpret_cast<llama_batch_ext *>(batch_pointer);
     const auto sampler = reinterpret_cast<llama_sampler *>(sampler_pointer);
     const auto model = llama_get_model(context);
     const auto vocab = llama_model_get_vocab(model);
 
-  //  if (!la_int_var) la_int_var = env->GetObjectClass(intvar_ncur);
-  //  if (!la_int_var_value) la_int_var_value = env->GetMethodID(la_int_var, "getValue", "()I");
-  //  if (!la_int_var_inc) la_int_var_inc = env->GetMethodID(la_int_var, "inc", "()V");
+    // Look up per call: a cached jclass would be an invalid local ref on later calls.
+    jclass int_var_class = env->GetObjectClass(intvar_ncur);
+    jmethodID int_var_value = env->GetMethodID(int_var_class, "getValue", "()I");
+    jmethodID int_var_inc   = env->GetMethodID(int_var_class, "inc", "()V");
+    env->DeleteLocalRef(int_var_class);
 
     // sample the most likely token
     const auto new_token_id = llama_sampler_sample(sampler, context, -1);
 
-    const auto n_cur = env->CallIntMethod(intvar_ncur, la_int_var_value);
+    const auto n_cur = env->CallIntMethod(intvar_ncur, int_var_value);
     if (llama_vocab_is_eog(vocab, new_token_id) || n_cur == n_len) {
         return nullptr;
     }
@@ -427,19 +294,19 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1loop(
     jstring new_token = nullptr;
     if (is_valid_utf8(cached_token_chars.c_str())) {
         new_token = env->NewStringUTF(cached_token_chars.c_str());
-        LOGi("cached: %s, new_token_chars: `%s`, id: %d", cached_token_chars.c_str(), new_token_chars.c_str(), new_token_id);
         cached_token_chars.clear();
     } else {
         new_token = env->NewStringUTF("");
     }
 
-    common_batch_clear(*batch);
-    common_batch_add(*batch, new_token_id, n_cur, { 0 }, true);
+    llama_batch_ext_clear(batch);
+    batch_add(batch, new_token_id, n_cur, true);
 
-    env->CallVoidMethod(intvar_ncur, la_int_var_inc);
+    env->CallVoidMethod(intvar_ncur, int_var_inc);
 
-    if (llama_decode(context, *batch) != 0) {
-        LOGe("llama_decode() returned null");
+    if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+        LOGe("llama_process() failed");
+        return nullptr;
     }
 
     return new_token;
@@ -448,5 +315,5 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1loop(
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_kv_1cache_1clear(JNIEnv *, jobject, jlong context) {
-    llama_kv_self_clear(reinterpret_cast<llama_context *>(context));
+    llama_memory_clear(llama_get_memory(reinterpret_cast<llama_context *>(context)), true);
 }

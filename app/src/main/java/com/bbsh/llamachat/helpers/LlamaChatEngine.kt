@@ -17,19 +17,23 @@ class LlamaChatEngine {
         LlamaBridge.backend_init()
         modelPtr = LlamaBridge.load_model(modelPath)
         ctxPtr = LlamaBridge.new_context(modelPtr)
-        batchPtr = LlamaBridge.new_batch(512, 0, 1)
+        batchPtr = LlamaBridge.new_batch(ctxPtr)
         samplerPtr = LlamaBridge.new_sampler()
     }
 
     fun sendMessage(prompt: String): String {
-        intCounter.i = 0
-
         val maxTokens = 64
-        LlamaBridge.completion_init(ctxPtr, batchPtr, prompt, false, maxTokens)
+        // Start fresh each message, and continue positions after the prompt tokens.
+        LlamaBridge.kv_cache_clear(ctxPtr)
+        val promptTokens = LlamaBridge.completion_init(ctxPtr, batchPtr, prompt, false, maxTokens)
+        if (promptTokens < 0) return ""
+        intCounter.i = promptTokens
+        // completion_loop stops when n_cur reaches this absolute position.
+        val endPos = promptTokens + maxTokens
 
         val sb = StringBuilder()
         for (i in 0 until maxTokens) {
-            val token = LlamaBridge.completion_loop(ctxPtr, batchPtr, samplerPtr, maxTokens, intCounter)
+            val token = LlamaBridge.completion_loop(ctxPtr, batchPtr, samplerPtr, endPos, intCounter)
                 ?: break
             sb.append(token)
         }

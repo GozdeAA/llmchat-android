@@ -14,13 +14,15 @@ object LlamaBridge {
     external fun free_context(ctxPtr: Long)
 
     // Chat Runtime
-    external fun new_batch(nTokens: Int, embd: Int, nSeqMax: Int): Long
+    // Batch capacity is the context's n_batch.
+    external fun new_batch(ctxPtr: Long): Long
     external fun free_batch(batchPtr: Long)
 
     external fun new_sampler(): Long
     external fun free_sampler(samplerPtr: Long)
 
     // Completion
+    // Returns the prompt token count, or -1 on error.
     external fun completion_init(ctxPtr: Long, batchPtr: Long, prompt: String, formatChat: Boolean, maxTokens: Int): Int
     external fun completion_loop(ctxPtr: Long, batchPtr: Long, samplerPtr: Long, maxTokens: Int, intVar: Any): String?
 
