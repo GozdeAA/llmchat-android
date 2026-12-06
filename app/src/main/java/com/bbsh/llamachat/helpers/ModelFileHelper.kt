@@ -3,31 +3,18 @@ package com.bbsh.llamachat.helpers
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 
-class ModelFileHelper(
-    private val context: Context,
-    private val onModelPicked: (uri: Uri) -> Unit
-) {
-    lateinit var launcher: ActivityResultLauncher<Array<String>>
+/** Copies a picked model file into app storage so native code can open it by path. */
+class ModelFileHelper(context: Context) {
 
-    fun registerPicker(activity: AppCompatActivity) {
-        launcher = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            if (uri != null) onModelPicked(uri)
-        }
-    }
+    // Application context: this is held by a ViewModel, which outlives activities.
+    private val context = context.applicationContext
 
-    fun launchPicker() {
-        launcher.launch(arrayOf("*/*")) // You can narrow this down if needed
-    }
-
-    /** Copies the picked model into app storage on the IO dispatcher; returns its path. */
+    /** Copies the model on the IO dispatcher; returns its absolute path. */
     suspend fun copyToInternal(uri: Uri): String = withContext(Dispatchers.IO) {
         val fileName = getFileName(uri) ?: "model.gguf"
         val destFile = File(context.filesDir, fileName)
