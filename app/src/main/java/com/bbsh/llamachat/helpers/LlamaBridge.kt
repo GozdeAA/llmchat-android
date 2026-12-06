@@ -12,6 +12,7 @@ object LlamaBridge {
     external fun new_context(modelPtr: Long): Long
     external fun free_model(modelPtr: Long)
     external fun free_context(ctxPtr: Long)
+    external fun backend_free()
 
     // Chat Runtime
     // Batch capacity is the context's n_batch.
@@ -22,6 +23,9 @@ object LlamaBridge {
     external fun free_sampler(samplerPtr: Long)
 
     // Completion
+    // Applies the model's chat template (ChatML fallback); null if formatting failed.
+    external fun format_chat(modelPtr: Long, system: String, user: String): String?
+
     // Returns the prompt token count, or -1 on error.
     external fun completion_init(ctxPtr: Long, batchPtr: Long, prompt: String, formatChat: Boolean, maxTokens: Int): Int
     external fun completion_loop(ctxPtr: Long, batchPtr: Long, samplerPtr: Long, maxTokens: Int, intVar: Any): String?

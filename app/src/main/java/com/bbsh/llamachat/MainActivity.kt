@@ -10,6 +10,9 @@ import android.widget.TextView
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bbsh.llamachat.helpers.LlamaBridge
@@ -80,11 +83,29 @@ class MainActivity : AppCompatActivity() {
         sendButton.isEnabled = false // disable until model is loaded
 
         // Model file picker
-        modelHelper = ModelFileHelper(this) { modelPath ->
-            llama.init(modelPath)
-            isModelLoaded = true
-            sendButton.isEnabled = true
-            appendMessage("System", "Model loaded and ready!")
+        // Model file picker. Copying and loading run off the main thread to avoid ANRs.
+        modelHelper = ModelFileHelper(this) { uri ->
+            loadModelButton.isEnabled = false
+            sendButton.isEnabled = false
+            isModelLoaded = false
+            lifecycleScope.launch {
+                try {
+                    appendMessage("System", "Copying model...")
+                    val modelPath = modelHelper.copyToInternal(uri)   // IO dispatcher
+                    appendMessage("System", "Loading model...")
+                    llama.init(modelPath)                             // engine thread
+                    isModelLoaded = true
+                    appendMessage("System", "Model loaded and ready!")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("MainActivity", "Model load failed", e)
+                    appendMessage("System", "Model load failed: ${e.message}")
+                } finally {
+                    loadModelButton.isEnabled = true
+                    sendButton.isEnabled = isModelLoaded
+                }
+            }
         }
 
         modelHelper.registerPicker(this)
@@ -99,8 +120,18 @@ class MainActivity : AppCompatActivity() {
                 appendMessage("You", input)
                 messageInput.text.clear()
 
-                val reply = llama.sendMessage(input)
-                appendMessage("LLaMA", reply)
+                // One generation at a time: the native context is not thread-safe.
+                sendButton.isEnabled = false
+                loadModelButton.isEnabled = false
+                lifecycleScope.launch {
+                    try {
+                        val reply = llama.sendMessage(input)   // engine thread
+                        appendMessage("LLaMA", reply)
+                    } finally {
+                        sendButton.isEnabled = true
+                        loadModelButton.isEnabled = true
+                    }
+                }
             }
         }
     }
@@ -111,7 +142,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        llama.release()
+        // Non-blocking: frees native memory on the engine thread after any running work.
+        llama.close()
         super.onDestroy()
     }
 

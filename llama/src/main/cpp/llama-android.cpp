@@ -198,6 +198,61 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_system_1info(JNIEnv *env, jobject) {
     return env->NewStringUTF(llama_print_system_info());
 }
 
+// Formats a system + user message with the model's own chat template (from the GGUF),
+// falling back to ChatML. Ends with the assistant turn prefix so the model answers next.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_bbsh_llamachat_helpers_LlamaBridge_format_1chat(
+        JNIEnv *env,
+        jobject,
+        jlong model_pointer,
+        jstring jsystem,
+        jstring juser
+    ) {
+    const auto model = reinterpret_cast<llama_model *>(model_pointer);
+
+    const char * system_c = env->GetStringUTFChars(jsystem, 0);
+    const char * user_c   = env->GetStringUTFChars(juser, 0);
+    const std::string system_msg = system_c;
+    const std::string user_msg   = user_c;
+    env->ReleaseStringUTFChars(jsystem, system_c);
+    env->ReleaseStringUTFChars(juser, user_c);
+
+    std::vector<llama_chat_message> messages;
+    if (!system_msg.empty()) {
+        messages.push_back({ "system", system_msg.c_str() });
+    }
+    messages.push_back({ "user", user_msg.c_str() });
+
+    const char * tmpl = llama_model_chat_template(model, nullptr);
+    if (!tmpl) {
+        LOGi("format_chat(): model has no chat template, using chatml");
+        tmpl = "chatml";
+    }
+
+    std::vector<char> buf((system_msg.size() + user_msg.size()) * 2 + 256);
+    int32_t n = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, buf.data(), (int32_t) buf.size());
+    if (n > (int32_t) buf.size()) {
+        buf.resize(n);
+        n = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, buf.data(), (int32_t) buf.size());
+    }
+    if (n < 0) {
+        // Template not supported by llama_chat_apply_template: retry with chatml.
+        LOGe("format_chat(): unsupported chat template, using chatml");
+        tmpl = "chatml";
+        n = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, buf.data(), (int32_t) buf.size());
+        if (n > (int32_t) buf.size()) {
+            buf.resize(n);
+            n = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, buf.data(), (int32_t) buf.size());
+        }
+        if (n < 0) {
+            return nullptr;
+        }
+    }
+
+    return env->NewStringUTF(std::string(buf.data(), n).c_str());
+}
+
 // Decodes the prompt (in chunks of n_batch) and returns its token count, or -1 on error.
 extern "C"
 JNIEXPORT jint JNICALL

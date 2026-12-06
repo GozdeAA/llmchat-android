@@ -1,33 +1,42 @@
 package com.bbsh.llamachat.helpers
 
-import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 
 class ModelFileHelper(
     private val context: Context,
-    private val onModelReady: (modelPath: String) -> Unit
+    private val onModelPicked: (uri: Uri) -> Unit
 ) {
     lateinit var launcher: ActivityResultLauncher<Array<String>>
 
     fun registerPicker(activity: AppCompatActivity) {
         launcher = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            if (uri != null) {
-                val fileName = getFileName(uri) ?: "model.gguf"
-                val copiedPath = copyModelToInternal(uri, fileName)
-                onModelReady(copiedPath)
-            }
+            if (uri != null) onModelPicked(uri)
         }
     }
 
     fun launchPicker() {
         launcher.launch(arrayOf("*/*")) // You can narrow this down if needed
+    }
+
+    /** Copies the picked model into app storage on the IO dispatcher; returns its path. */
+    suspend fun copyToInternal(uri: Uri): String = withContext(Dispatchers.IO) {
+        val fileName = getFileName(uri) ?: "model.gguf"
+        val destFile = File(context.filesDir, fileName)
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open $uri")
+        input.use {
+            FileOutputStream(destFile).use { output -> it.copyTo(output) }
+        }
+        destFile.absolutePath
     }
 
     private fun getFileName(uri: Uri): String? {
@@ -38,15 +47,5 @@ class ModelFileHelper(
             }
         }
         return null
-    }
-
-    private fun copyModelToInternal(uri: Uri, fileName: String): String {
-        val destFile = File(context.filesDir, fileName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(destFile).use { output ->
-                input.copyTo(output)
-            }
-        }
-        return destFile.absolutePath
     }
 }
