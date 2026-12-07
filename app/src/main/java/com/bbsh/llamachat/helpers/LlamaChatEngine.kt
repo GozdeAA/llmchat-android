@@ -1,7 +1,10 @@
 package com.bbsh.llamachat.helpers
 
+import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -28,17 +31,27 @@ class LlamaChatEngine {
         fun inc() { i++ }
     }
 
-    /** Loads a model, replacing (and freeing) any previously loaded one. */
-    suspend fun init(modelPath: String) = withContext(dispatcher) {
+    /**
+     * Loads a model from an open file descriptor, replacing (and freeing) any previously
+     * loaded one. Native code keeps its own duplicate of [fd]; the caller may close it after.
+     */
+    suspend fun init(fd: Int) = withContext(dispatcher) {
         if (!backendInitialized) {
+            LlamaBridge.log_to_android()   // route llama.cpp logs to Logcat
             LlamaBridge.backend_init()
             backendInitialized = true
+            Log.i(TAG, "System info: ${LlamaBridge.system_info()}")
         }
         releaseNative()
-        modelPtr = LlamaBridge.load_model(modelPath)
+
+        val t0 = SystemClock.elapsedRealtime()
+        modelPtr = LlamaBridge.load_model_fd(fd)
+        val t1 = SystemClock.elapsedRealtime()
         ctxPtr = LlamaBridge.new_context(modelPtr)
         batchPtr = LlamaBridge.new_batch(ctxPtr)
         samplerPtr = LlamaBridge.new_sampler()
+        val t2 = SystemClock.elapsedRealtime()
+        Log.i(TAG, "Model loaded in ${t1 - t0} ms, context created in ${t2 - t1} ms")
     }
 
     suspend fun sendMessage(message: String): String = withContext(dispatcher) {
@@ -48,22 +61,45 @@ class LlamaChatEngine {
 
         // Start fresh each message, and continue positions after the prompt tokens.
         LlamaBridge.kv_cache_clear(ctxPtr)
+        val tStart = SystemClock.elapsedRealtime()
         val promptTokens = LlamaBridge.completion_init(ctxPtr, batchPtr, prompt, true, MAX_TOKENS)
         if (promptTokens < 0) return@withContext ""
+        val tPrompt = SystemClock.elapsedRealtime()
         intCounter.i = promptTokens
         // completion_loop stops when n_cur reaches this absolute position.
         val endPos = promptTokens + MAX_TOKENS
 
         val sb = StringBuilder()
+        var tFirstToken = 0L
         for (i in 0 until MAX_TOKENS) {
             if (closed) break
             val token = LlamaBridge.completion_loop(ctxPtr, batchPtr, samplerPtr, endPos, intCounter)
                 ?: break
+            if (tFirstToken == 0L) tFirstToken = SystemClock.elapsedRealtime()
             sb.append(token)
         }
+        val tEnd = SystemClock.elapsedRealtime()
 
+        logStats(promptTokens, tStart, tPrompt, tFirstToken, tEnd, intCounter.i - promptTokens)
         sb.toString().trim()
     }
+
+    private fun logStats(
+        promptTokens: Int, tStart: Long, tPrompt: Long, tFirstToken: Long, tEnd: Long, genTokens: Int,
+    ) {
+        val promptMs = tPrompt - tStart
+        val genMs = tEnd - tPrompt
+        Log.i(
+            TAG,
+            "Prompt: $promptTokens tok in $promptMs ms (${rate(promptTokens, promptMs)} tok/s) | " +
+                "Generation: $genTokens tok in $genMs ms (${rate(genTokens, genMs)} tok/s) | " +
+                "First token after ${if (tFirstToken > 0) tFirstToken - tStart else -1} ms | " +
+                "Total ${tEnd - tStart} ms"
+        )
+    }
+
+    private fun rate(tokens: Int, ms: Long): String =
+        if (ms <= 0) "-" else String.format(Locale.US, "%.1f", tokens * 1000.0 / ms)
 
     /**
      * Safe to call from the main thread: returns immediately. A running generation stops
@@ -89,6 +125,8 @@ class LlamaChatEngine {
     }
 
     companion object {
+        private const val TAG = "LlamaChatEngine"
+
         // Max tokens generated per reply. Prompt + MAX_TOKENS must fit in n_ctx (2048).
         const val MAX_TOKENS = 512
         const val SYSTEM_PROMPT = "You are a helpful assistant."

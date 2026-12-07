@@ -1,7 +1,11 @@
 #include <android/log.h>
 #include <jni.h>
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <unistd.h>
 #include "llama.h"
@@ -74,30 +78,55 @@ static int32_t batch_add(llama_batch_ext * batch, llama_token token, llama_pos p
     return idx;
 }
 
+// llama_model_load_from_file_ptr does not take ownership of the FILE*: keep it open
+// for the model's lifetime and close it in free_model.
+static std::unordered_map<llama_model *, FILE *> model_files;
+
+// Loads a model from an open file descriptor (e.g. from ContentResolver.openFileDescriptor),
+// so a picked document is used in place, without copying it. The fd is dup'ed: the caller
+// may close its own descriptor once this returns. Weights are still mmap'ed from the fd.
 extern "C"
 JNIEXPORT jlong JNICALL
-Java_com_bbsh_llamachat_helpers_LlamaBridge_load_1model(JNIEnv *env, jobject, jstring filename) {
+Java_com_bbsh_llamachat_helpers_LlamaBridge_load_1model_1fd(JNIEnv *env, jobject, jint fd) {
+    const int own_fd = dup(fd);
+    if (own_fd < 0) {
+        LOGe("load_model_fd(): dup(%d) failed: %s", fd, strerror(errno));
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "dup() failed");
+        return 0;
+    }
+    FILE * file = fdopen(own_fd, "rb");
+    if (!file) {
+        LOGe("load_model_fd(): fdopen failed: %s", strerror(errno));
+        close(own_fd);
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "fdopen() failed");
+        return 0;
+    }
+
+    LOGi("Loading model from fd %d", fd);
     llama_model_params model_params = llama_model_default_params();
-
-    auto path_to_model = env->GetStringUTFChars(filename, 0);
-    LOGi("Loading model from %s", path_to_model);
-
-    auto model = llama_model_load_from_file(path_to_model, model_params);
-    env->ReleaseStringUTFChars(filename, path_to_model);
+    auto model = llama_model_load_from_file_ptr(file, model_params);
 
     if (!model) {
-        LOGe("load_model() failed");
+        fclose(file);
+        LOGe("load_model_fd() failed");
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "load_model() failed");
         return 0;
     }
 
+    model_files[model] = file;
     return reinterpret_cast<jlong>(model);
 }
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1model(JNIEnv *, jobject, jlong model) {
-    llama_model_free(reinterpret_cast<llama_model *>(model));
+Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1model(JNIEnv *, jobject, jlong jmodel) {
+    auto model = reinterpret_cast<llama_model *>(jmodel);
+    llama_model_free(model);
+    auto it = model_files.find(model);
+    if (it != model_files.end()) {
+        fclose(it->second);
+        model_files.erase(it);
+    }
 }
 
 extern "C"

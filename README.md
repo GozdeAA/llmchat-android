@@ -31,7 +31,7 @@ llamachat/
 │       └── helpers/
 │           ├── LlamaBridge.kt             # JNI declarations (external fun)
 │           ├── LlamaChatEngine.kt         # Native resource lifecycle, generation loop
-│           └── ModelFileHelper.kt         # Copies the picked model into app storage
+│           └── ModelFileHelper.kt         # Opens the picked model in place (fd, no copy)
 └── llama/                                 # Android library module with native code only
     └── src/main/cpp/
         ├── CMakeLists.txt                 # Downloads llama.cpp and builds the JNI library
@@ -48,7 +48,7 @@ MainActivity  ──(StateFlow<ChatUiState>)──  ChatViewModel
                          ┌────────────────────┴───────────────┐
                          ▼                                    ▼
                  ModelFileHelper                       LlamaChatEngine
-             (Dispatchers.IO: copy)              ("llama-engine" thread)
+             (Dispatchers.IO: open fd)           ("llama-engine" thread)
                                                               │
                                                               ▼
                                                         LlamaBridge  (Kotlin, external fun)
@@ -65,12 +65,12 @@ MainActivity  ──(StateFlow<ChatUiState>)──  ChatViewModel
 **`MainActivity`**: Only renders. It holds no chat or model state of its own. It collects `ChatViewModel.state` with `repeatOnLifecycle(STARTED)`, and for each `ChatUiState` it updates the transcript and enables or disables the buttons. The "Load Model" button opens the system file picker through `ActivityResultContracts.OpenDocument`.
 
 **`ChatViewModel`**: Holds the app state (`messages`, `isModelLoaded`, `isBusy`) in a single `MutableStateFlow`.
-- `loadModel(uri)`: Copies the model into app storage, then initializes the engine. It adds a system message to the chat at each step.
+- `loadModel(uri)`: Opens the model file in place and initializes the engine with its file descriptor. It adds a system message to the chat at each step, including how long loading took.
 - `sendMessage(text)`: Adds the user message, waits for the engine's reply, and adds the reply as an assistant message.
 - `isBusy` is `true` while any work is running. During that time the send and load buttons are disabled.
 - `onCleared()` calls `engine.close()` to free native memory.
 
-**`ModelFileHelper`**: The file picker returns a `content://` URI, but the native code has to open the model by **file path**. So the model is copied into `filesDir` (keeping its original file name) on `Dispatchers.IO`, and its absolute path is returned.
+**`ModelFileHelper`**: The file picker returns a `content://` URI, not a file path. The URI is opened with `ContentResolver.openFileDescriptor`, and the native side loads the model from that descriptor (`llama_model_load_from_file_ptr`), still mmap-ing the weights. So a model in Downloads is used **in place, without copying it**. Only if the provider cannot give a seekable file (e.g. a cloud document streamed through a pipe) is it copied to `cacheDir`; that copy is unlinked immediately, so its space is freed when the model is. Copies made in `filesDir` by earlier versions are deleted.
 
 **`LlamaChatEngine`**: The only class that talks to the native side.
 - It creates a single thread named `llama-engine` with `Executors.newSingleThreadExecutor` and turns it into a coroutine dispatcher. Every `LlamaBridge` call runs on that thread inside `withContext(dispatcher)`. There are two reasons: the llama context is not thread-safe, and this guarantees that `close()` frees native memory only after any running load or generation has finished.
@@ -155,7 +155,7 @@ Each Kotlin `external fun` maps to a C++ function named by the JNI rules. Dots i
 
 ```kotlin
 // Kotlin: com.bbsh.llamachat.helpers.LlamaBridge
-external fun load_model(modelPath: String): Long
+external fun load_model_fd(fd: Int): Long
 ```
 ```cpp
 // C++
@@ -172,7 +172,7 @@ Native objects (`llama_model*`, `llama_context*`, `llama_batch_ext*`, `llama_sam
 |---|---|---|
 | `backend_init()` / `backend_free()` | `llama_backend_init` / `llama_backend_free` | Starts / shuts down the backend once |
 | `log_to_android()` | `llama_log_set` | Sends llama.cpp logs to Logcat |
-| `load_model(path)` | `llama_model_load_from_file` | Loads a GGUF model; throws `IllegalStateException` on failure |
+| `load_model_fd(fd)` | `llama_model_load_from_file_ptr` | Loads a GGUF model from a file descriptor (dup'ed; closed in `free_model`); throws `IllegalStateException` on failure |
 | `new_context(model)` | `llama_init_from_model` | `n_ctx = 2048`, `n_batch = 512`, threads = `cores − 2` (clamped to 1–8) |
 | `new_batch(ctx)` | `llama_batch_ext_init` | Batch whose capacity is the context's `n_batch` |
 | `new_sampler()` | `llama_sampler_chain_init` + `llama_sampler_init_greedy` | Greedy sampling (always the most likely token) |
@@ -185,9 +185,10 @@ Native objects (`llama_model*`, `llama_context*`, `llama_batch_ext*`, `llama_sam
 ## Life of a message
 
 1. **Loading a model** (`ChatViewModel.loadModel`)
-   1. `ModelFileHelper.copyToInternal(uri)` copies the model to `filesDir/<file name>`.
-   2. `LlamaChatEngine.init(path)` runs on the engine thread:
-      `backend_init` (first time only) → free any previous model → `load_model` → `new_context` → `new_batch` → `new_sampler`.
+   1. `ModelFileHelper.open(uri)` opens a read-only descriptor of the original file (no copy).
+   2. `LlamaChatEngine.init(fd)` runs on the engine thread:
+      `log_to_android` + `backend_init` (first time only) → free any previous model → `load_model_fd` → `new_context` → `new_batch` → `new_sampler`.
+   3. The ViewModel closes its descriptor; the native side keeps its own duplicate until `free_model`.
 
 2. **Sending a message** (`LlamaChatEngine.sendMessage`)
    1. **Formatting:** `format_chat` puts the system prompt (`"You are a helpful assistant."`) and the user message into the model's chat template. It ends with the start of the assistant turn, so the model answers next.
@@ -222,6 +223,18 @@ Or open the project in Android Studio and press **Run**.
 1. Download a `.gguf` model to your phone. Small, quantized models work best on mobile devices (for example 0.5B–3B parameters, `Q4_K_M`). You can find many GGUF models on Hugging Face.
 2. In the app, tap **Load Model** and pick the file.
 3. When you see "Model loaded and ready!", type a message and tap **Send**.
+
+### Performance logs
+
+Load times and generation speed are written to Logcat:
+
+```bash
+adb logcat -s LlamaChatEngine ModelFileHelper ChatViewModel llama-android.cpp
+```
+
+- `ModelFileHelper`: whether the model is used in place or copied (and how long the copy took)
+- `LlamaChatEngine`: llama.cpp system info (CPU features such as `DOTPROD`, `FP16_VA`) at first load; model load and context creation times; per reply, prompt and generation tokens/s, time to first token and total time
+- `llama-android.cpp`: llama.cpp's own logs (model metadata, buffer sizes)
 
 ## Tunable values
 

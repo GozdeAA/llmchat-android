@@ -6,9 +6,12 @@ object LlamaBridge {
     }
 
     external fun log_to_android()
+    // CPU features llama.cpp was built with (NEON, DOTPROD, FP16_VA, ...).
+    external fun system_info(): String
     // Model + Context
     external fun backend_init()
-    external fun load_model(modelPath: String): Long
+    // Loads from an open file descriptor (dup'ed natively; the caller may close its own).
+    external fun load_model_fd(fd: Int): Long
     external fun new_context(modelPtr: Long): Long
     external fun free_model(modelPtr: Long)
     external fun free_context(ctxPtr: Long)

@@ -2,6 +2,7 @@ package com.bbsh.llamachat.viewmodels
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 data class ChatMessage(val sender: Sender, val text: String) {
     enum class Sender(val label: String) { USER("You"), ASSISTANT("LLaMA"), SYSTEM("System") }
@@ -21,7 +23,7 @@ data class ChatMessage(val sender: Sender, val text: String) {
 data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val isModelLoaded: Boolean = false,
-    // A copy, load or generation is running; the engine does one thing at a time.
+    // A load or generation is running; the engine does one thing at a time.
     val isBusy: Boolean = false,
 ) {
     val canSend: Boolean get() = isModelLoaded && !isBusy
@@ -46,12 +48,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                addMessage(ChatMessage.Sender.SYSTEM, "Copying model...")
-                val modelPath = modelFiles.copyToInternal(uri)   // IO dispatcher
                 addMessage(ChatMessage.Sender.SYSTEM, "Loading model...")
-                engine.init(modelPath)                           // engine thread
+                val start = SystemClock.elapsedRealtime()
+                // Opened in place (no copy); native code keeps its own duplicate of the fd.
+                modelFiles.open(uri).use { pfd ->                // IO dispatcher
+                    engine.init(pfd.fd)                          // engine thread
+                }
+                val seconds = (SystemClock.elapsedRealtime() - start) / 1000.0
+                Log.i(TAG, "Model ready in ${"%.1f".format(Locale.US, seconds)} s")
                 _state.update { it.copy(isModelLoaded = true) }
-                addMessage(ChatMessage.Sender.SYSTEM, "Model loaded and ready!")
+                addMessage(ChatMessage.Sender.SYSTEM, "Model loaded and ready! (${"%.1f".format(Locale.US, seconds)} s)")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
