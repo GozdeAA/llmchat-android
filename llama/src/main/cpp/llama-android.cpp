@@ -20,6 +20,68 @@
 
 static std::string cached_token_chars;
 
+// What each context's KV cache holds (sequence 0, positions 0..n-1). A new prompt that
+// starts with the same tokens (the earlier turns of the chat) reuses them instead of
+// decoding the whole conversation again.
+struct context_state {
+    std::vector<llama_token> tokens;
+    // Prompt tokens the last completion_init took from the cache.
+    int n_reused = 0;
+};
+static std::unordered_map<llama_context *, context_state> context_states;
+
+// Forgets the cache contents, e.g. after a failed decode left them unknown.
+static void reset_context_state(llama_context * context) {
+    llama_memory_clear(llama_get_memory(context), true);
+    context_states[context] = context_state{};
+}
+
+// Tokenizes a chat-formatted prompt: special tokens like <|eot_id|> are parsed, and BOS is
+// added as the model asks. A template that writes BOS itself would then give two: keep one.
+static std::vector<llama_token> tokenize_prompt(llama_context * context, const std::string & text) {
+    auto tokens = common_tokenize(context, text, true, true);
+    const llama_token bos = llama_vocab_bos(llama_model_get_vocab(llama_get_model(context)));
+    if (tokens.size() >= 2 && tokens[0] == bos && tokens[1] == bos) {
+        tokens.erase(tokens.begin());
+    }
+    return tokens;
+}
+
+// A run of cached tokens to move back over a removed gap: the prompt continues at
+// prompt[from] with cache[from + offset ..], for `length` tokens. length 0: no match.
+struct shifted_match {
+    int offset = 0;
+    int length = 0;
+};
+
+// Shorter runs could match by chance (e.g. a template header) and save little.
+static constexpr int MIN_SHIFT_TOKENS = 16;
+
+// Finds where the prompt, after its first `from` tokens (which equal the cache's), picks up
+// again further on in the cache. Takes the longest such run.
+static shifted_match find_shifted_match(
+        const std::vector<llama_token> & cache, const std::vector<llama_token> & prompt, int from) {
+    shifted_match best;
+    if (from >= (int) prompt.size()) {
+        return best;
+    }
+    for (int start = from + 1; start < (int) cache.size(); start++) {
+        int len = 0;
+        while (start + len < (int) cache.size() && from + len < (int) prompt.size()
+               && cache[start + len] == prompt[from + len]) {
+            len++;
+        }
+        if (len > best.length) {
+            best.offset = start - from;
+            best.length = len;
+        }
+    }
+    if (best.length < MIN_SHIFT_TOKENS) {
+        best = shifted_match{};
+    }
+    return best;
+}
+
 static bool is_valid_utf8(const char * string) {
     if (!string) {
         return true;
@@ -131,7 +193,7 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1model(JNIEnv *, jobject, jlong
 
 extern "C"
 JNIEXPORT jlong JNICALL
-Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1context(JNIEnv *env, jobject, jlong jmodel) {
+Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1context(JNIEnv *env, jobject, jlong jmodel, jint n_ctx) {
     auto model = reinterpret_cast<llama_model *>(jmodel);
 
     if (!model) {
@@ -145,7 +207,9 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1context(JNIEnv *env, jobject, j
 
     llama_context_params ctx_params = llama_context_default_params();
 
-    ctx_params.n_ctx           = 2048;
+    // No point in a window larger than the model was trained for.
+    const int n_ctx_train = llama_model_n_ctx_train(model);
+    ctx_params.n_ctx           = n_ctx_train > 0 ? std::min((int) n_ctx, n_ctx_train) : n_ctx;
     ctx_params.n_batch         = 512;
     ctx_params.n_threads       = n_threads;
     ctx_params.n_threads_batch = n_threads;
@@ -171,7 +235,9 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_n_1ctx(JNIEnv *, jobject, jlong cont
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1context(JNIEnv *, jobject, jlong context) {
-    llama_free(reinterpret_cast<llama_context *>(context));
+    const auto ctx = reinterpret_cast<llama_context *>(context);
+    context_states.erase(ctx);
+    llama_free(ctx);
 }
 
 extern "C"
@@ -206,13 +272,44 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1batch(JNIEnv *, jobject, jlong
 
 extern "C"
 JNIEXPORT jlong JNICALL
-Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1sampler(JNIEnv *, jobject) {
+Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1sampler(
+        JNIEnv *,
+        jobject,
+        jlong model_pointer,
+        jfloat temperature,
+        jint top_k,
+        jfloat top_p,
+        jfloat repeat_penalty,
+        jint repeat_last_n
+    ) {
+    const auto model = reinterpret_cast<llama_model *>(model_pointer);
     auto sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+
+    if (temperature <= 0.0f) {
+        // Deterministic: always the most likely token.
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+        return reinterpret_cast<jlong>(smpl);
+    }
+
+    // Each step narrows or reshapes the candidates; dist then draws one at random.
+    // top_k first: the penalty sampler is slow on the full vocabulary (128k for Llama 3).
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
+    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vocab, repeat_last_n, repeat_penalty, 0.0f, 0.0f));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(top_p, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     return reinterpret_cast<jlong>(smpl);
+}
+
+// Forgets the tokens the repetition penalty remembers; call before each reply.
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_bbsh_llamachat_helpers_LlamaBridge_reset_1sampler(JNIEnv *, jobject, jlong sampler_pointer) {
+    llama_sampler_reset(reinterpret_cast<llama_sampler *>(sampler_pointer));
 }
 
 extern "C"
@@ -233,8 +330,16 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_system_1info(JNIEnv *env, jobject) {
     return env->NewStringUTF(llama_print_system_info());
 }
 
-// Formats a system + user message with the model's own chat template (from the GGUF),
-// falling back to ChatML. Ends with the assistant turn prefix so the model answers next.
+static std::string to_std_string(JNIEnv * env, jstring jstr) {
+    const char * chars = env->GetStringUTFChars(jstr, 0);
+    std::string str = chars;
+    env->ReleaseStringUTFChars(jstr, chars);
+    return str;
+}
+
+// Formats a conversation with the model's own chat template (from the GGUF), falling back
+// to ChatML: the system message, then roles[i]/contents[i] ("user" or "assistant") in order.
+// Ends with the assistant turn prefix so the model answers next.
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_format_1chat(
@@ -242,22 +347,33 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_format_1chat(
         jobject,
         jlong model_pointer,
         jstring jsystem,
-        jstring juser
+        jobjectArray jroles,
+        jobjectArray jcontents
     ) {
     const auto model = reinterpret_cast<llama_model *>(model_pointer);
 
-    const char * system_c = env->GetStringUTFChars(jsystem, 0);
-    const char * user_c   = env->GetStringUTFChars(juser, 0);
-    const std::string system_msg = system_c;
-    const std::string user_msg   = user_c;
-    env->ReleaseStringUTFChars(jsystem, system_c);
-    env->ReleaseStringUTFChars(juser, user_c);
+    const std::string system_msg = to_std_string(env, jsystem);
+    const jsize n_turns = env->GetArrayLength(jcontents);
+    std::vector<std::string> roles, contents;
+    size_t total_chars = system_msg.size();
+    for (jsize i = 0; i < n_turns; i++) {
+        auto jrole    = (jstring) env->GetObjectArrayElement(jroles, i);
+        auto jcontent = (jstring) env->GetObjectArrayElement(jcontents, i);
+        roles.push_back(to_std_string(env, jrole));
+        contents.push_back(to_std_string(env, jcontent));
+        env->DeleteLocalRef(jrole);
+        env->DeleteLocalRef(jcontent);
+        total_chars += contents.back().size();
+    }
 
+    // Points into roles/contents: they must outlive `messages`.
     std::vector<llama_chat_message> messages;
     if (!system_msg.empty()) {
         messages.push_back({ "system", system_msg.c_str() });
     }
-    messages.push_back({ "user", user_msg.c_str() });
+    for (jsize i = 0; i < n_turns; i++) {
+        messages.push_back({ roles[i].c_str(), contents[i].c_str() });
+    }
 
     const char * tmpl = llama_model_chat_template(model, nullptr);
     if (!tmpl) {
@@ -265,7 +381,7 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_format_1chat(
         tmpl = "chatml";
     }
 
-    std::vector<char> buf((system_msg.size() + user_msg.size()) * 2 + 256);
+    std::vector<char> buf(total_chars * 2 + 256 * (n_turns + 1));
     int32_t n = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, buf.data(), (int32_t) buf.size());
     if (n > (int32_t) buf.size()) {
         buf.resize(n);
@@ -288,7 +404,24 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_format_1chat(
     return env->NewStringUTF(std::string(buf.data(), n).c_str());
 }
 
-// Decodes the prompt (in chunks of n_batch) and returns its token count, or -1 on error.
+// Token count of a chat-formatted prompt, as completion_init would see it.
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_bbsh_llamachat_helpers_LlamaBridge_count_1tokens(JNIEnv *env, jobject, jlong context_pointer, jstring jtext) {
+    const auto context = reinterpret_cast<llama_context *>(context_pointer);
+    return (jint) tokenize_prompt(context, to_std_string(env, jtext)).size();
+}
+
+// Prompt tokens the last completion_init reused from the KV cache.
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_bbsh_llamachat_helpers_LlamaBridge_n_1reused(JNIEnv *, jobject, jlong context_pointer) {
+    return (jint) context_states[reinterpret_cast<llama_context *>(context_pointer)].n_reused;
+}
+
+// Puts a chat-formatted prompt in the KV cache and returns its token count, or -1 on error.
+// The part that matches the cache (the chat so far) is kept; only the rest is decoded,
+// in chunks of n_batch. n_len tokens must still fit after the prompt.
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1init(
@@ -297,25 +430,18 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1init(
         jlong context_pointer,
         jlong batch_pointer,
         jstring jtext,
-        jboolean format_chat,
         jint n_len
     ) {
 
     cached_token_chars.clear();
 
-    const auto text = env->GetStringUTFChars(jtext, 0);
     const auto context = reinterpret_cast<llama_context *>(context_pointer);
     const auto batch = reinterpret_cast<llama_batch_ext *>(batch_pointer);
-
-    bool parse_special = (format_chat == JNI_TRUE);
-    const auto tokens_list = common_tokenize(context, text, true, parse_special);
-    env->ReleaseStringUTFChars(jtext, text);
+    const auto tokens_list = tokenize_prompt(context, to_std_string(env, jtext));
 
     const int n_tokens = (int) tokens_list.size();
     const int n_ctx    = (int) llama_n_ctx(context);
     const int n_batch  = (int) llama_n_batch(context);
-
-    LOGi("n_len = %d, n_ctx = %d, n_prompt = %d", n_len, n_ctx, n_tokens);
 
     if (n_tokens == 0) {
         LOGe("completion_init(): empty prompt");
@@ -326,7 +452,55 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1init(
         return -1;
     }
 
-    for (int start = 0; start < n_tokens; start += n_batch) {
+    // Longest common prefix of the cache and the new prompt.
+    auto & state = context_states[context];
+    int n_common = 0;
+    while (n_common < (int) state.tokens.size() && n_common < n_tokens
+           && state.tokens[n_common] == tokens_list[n_common]) {
+        n_common++;
+    }
+    const auto mem = llama_get_memory(context);
+
+    // When old messages were trimmed, the prompt goes on with tokens that are still in the
+    // cache, only further back: [common][dropped][kept...] in the cache versus [common][kept...]
+    // in the prompt. Cut the dropped part out and shift the kept part back, instead of
+    // decoding it again. (Its keys and values were computed while the dropped messages were
+    // still there; llama.cpp's context shift accepts the same approximation.)
+    const auto shift = find_shifted_match(state.tokens, tokens_list, n_common);
+    int n_shifted = 0;
+    if (shift.length > 0 && llama_memory_can_shift(mem)) {
+        const int p_kept = n_common + shift.offset;   // where the kept part starts in the cache
+        const int p_end  = p_kept + shift.length;
+        if (llama_memory_seq_rm(mem, 0, p_end, -1) && llama_memory_seq_rm(mem, 0, n_common, p_kept)) {
+            llama_memory_seq_add(mem, 0, p_kept, p_end, -shift.offset);
+            state.tokens.erase(state.tokens.begin() + p_end, state.tokens.end());
+            state.tokens.erase(state.tokens.begin() + n_common, state.tokens.begin() + p_kept);
+            LOGi("completion_init(): dropped %d cached tokens, shifted %d back", shift.offset, shift.length);
+            n_shifted = shift.length;
+            n_common += shift.length;
+        } else {
+            LOGi("completion_init(): cache cannot be cut, decoding the whole prompt");
+            reset_context_state(context);
+            n_common = 0;
+        }
+    }
+
+    // The last prompt token is always decoded again: its logits pick the first reply token.
+    n_common = std::min(n_common, n_tokens - 1);
+
+    // Drop whatever follows the common part (e.g. older turns that were trimmed away).
+    if (!llama_memory_seq_rm(mem, 0, n_common, -1)) {
+        LOGi("completion_init(): cache cannot be cut, decoding the whole prompt");
+        reset_context_state(context);
+        n_common = 0;
+    }
+    state.tokens.resize(n_common);
+    state.n_reused = n_common;
+
+    LOGi("n_len = %d, n_ctx = %d, n_prompt = %d, reused = %d (shifted %d)",
+         n_len, n_ctx, n_tokens, n_common, n_shifted);
+
+    for (int start = n_common; start < n_tokens; start += n_batch) {
         const int end = std::min(start + n_batch, n_tokens);
 
         llama_batch_ext_clear(batch);
@@ -334,14 +508,17 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1init(
             // logits only for the last token of the prompt
             if (batch_add(batch, tokens_list[i], i, i == n_tokens - 1) < 0) {
                 LOGe("completion_init(): batch is full");
+                reset_context_state(context);
                 return -1;
             }
         }
 
         if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             LOGe("llama_process() failed for prompt tokens [%d, %d)", start, end);
+            reset_context_state(context);
             return -1;
         }
+        state.tokens.insert(state.tokens.end(), tokens_list.begin() + start, tokens_list.begin() + end);
     }
 
     return n_tokens;
@@ -396,8 +573,11 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1loop(
 
     if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
         LOGe("llama_process() failed");
+        reset_context_state(context);
         return nullptr;
     }
+    // Now in the cache: the next turn's prompt reuses the reply instead of decoding it again.
+    context_states[context].tokens.push_back(new_token_id);
 
     return new_token;
 }
@@ -405,5 +585,5 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_completion_1loop(
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_kv_1cache_1clear(JNIEnv *, jobject, jlong context) {
-    llama_memory_clear(llama_get_memory(reinterpret_cast<llama_context *>(context)), true);
+    reset_context_state(reinterpret_cast<llama_context *>(context));
 }

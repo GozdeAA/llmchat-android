@@ -11,6 +11,7 @@ import com.bbsh.llamachat.helpers.LlamaChatEngine
 import com.bbsh.llamachat.helpers.MemoryMonitor
 import com.bbsh.llamachat.helpers.MemoryStats
 import com.bbsh.llamachat.helpers.ModelFileHelper
+import com.bbsh.llamachat.helpers.PromptTooLongException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -25,7 +26,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-data class ChatMessage(val sender: Sender, val text: String) {
+data class ChatMessage(
+    val sender: Sender,
+    val text: String,
+    /** A system note about something that went wrong. */
+    val isError: Boolean = false,
+    /** An assistant reply that hit the token limit before it ended. */
+    val isTruncated: Boolean = false,
+) {
     enum class Sender(val label: String) { USER("You"), ASSISTANT("LLaMA"), SYSTEM("System") }
 }
 
@@ -39,15 +47,16 @@ data class ChatUiState(
     val isGenerating: Boolean = false,
     // The reply in progress, or the last one; null while its prompt is being decoded.
     val generation: GenerationStats? = null,
-    // Tokens of finished replies (prompt + generated) since the model was loaded.
+    // Tokens processed for finished replies (new prompt + generated) since the model was loaded.
     val sessionTokens: Int = 0,
 ) {
     val canSend: Boolean get() = isModelLoaded && !isBusy
     val canLoadModel: Boolean get() = !isBusy
+    val canStartNewChat: Boolean get() = isModelLoaded && !isBusy && messages.isNotEmpty()
 
     /** Includes the reply in progress. */
     val sessionTokensLive: Int
-        get() = sessionTokens + if (isGenerating) generation?.totalTokens ?: 0 else 0
+        get() = sessionTokens + if (isGenerating) generation?.processedTokens ?: 0 else 0
 }
 
 /**
@@ -96,7 +105,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 Log.e(TAG, "Model load failed", e)
                 _state.update { it.copy(modelName = null) }
-                addMessage(ChatMessage.Sender.SYSTEM, "Model load failed: ${e.message}")
+                addMessage(ChatMessage.Sender.SYSTEM, "Model load failed: ${e.message}", isError = true)
             } finally {
                 _state.update { it.copy(isBusy = false) }
             }
@@ -114,28 +123,66 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val reply = engine.sendMessage(input) { stats ->  // engine thread
                     _state.update { it.copy(generation = stats) }
                 }
-                addMessage(ChatMessage.Sender.ASSISTANT, reply)
+                if (reply.droppedMessages > 0) {
+                    addMessage(
+                        ChatMessage.Sender.SYSTEM,
+                        "Context full: the model forgot the ${reply.droppedMessages} oldest messages",
+                    )
+                }
+                if (reply.text.isEmpty()) {
+                    addMessage(ChatMessage.Sender.SYSTEM, "The model returned an empty reply", isError = true)
+                } else {
+                    addMessage(ChatMessage.Sender.ASSISTANT, reply.text, isTruncated = reply.truncated)
+                }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: PromptTooLongException) {
+                addMessage(
+                    ChatMessage.Sender.SYSTEM,
+                    "Message too long: ${fmt(e.tokens)} tokens with the system prompt, the limit is ${fmt(e.limit)}. " +
+                        "It was not sent.",
+                    isError = true,
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "Generation failed", e)
-                addMessage(ChatMessage.Sender.SYSTEM, "Generation failed: ${e.message}")
+                addMessage(ChatMessage.Sender.SYSTEM, "Generation failed: ${e.message}", isError = true)
             } finally {
                 // One update, so the reply is never counted twice in sessionTokensLive.
                 _state.update {
                     it.copy(
                         isBusy = false,
                         isGenerating = false,
-                        sessionTokens = it.sessionTokens + (it.generation?.totalTokens ?: 0),
+                        sessionTokens = it.sessionTokens + (it.generation?.processedTokens ?: 0),
                     )
                 }
             }
         }
     }
 
-    private fun addMessage(sender: ChatMessage.Sender, text: String) {
-        _state.update { it.copy(messages = it.messages + ChatMessage(sender, text)) }
+    /** Clears the chat and the model's memory of it; the model stays loaded. */
+    fun startNewChat() {
+        if (!_state.value.canStartNewChat) return
+        _state.update { it.copy(isBusy = true) }
+        viewModelScope.launch {
+            try {
+                engine.clearConversation()
+                _state.update { it.copy(messages = emptyList(), generation = null) }
+            } finally {
+                _state.update { it.copy(isBusy = false) }
+            }
+        }
     }
+
+    private fun addMessage(
+        sender: ChatMessage.Sender,
+        text: String,
+        isError: Boolean = false,
+        isTruncated: Boolean = false,
+    ) {
+        _state.update { it.copy(messages = it.messages + ChatMessage(sender, text, isError, isTruncated)) }
+    }
+
+    private fun fmt(n: Int) = String.format(Locale.US, "%,d", n)
 
     override fun onCleared() {
         // Non-blocking: frees native memory on the engine thread after any running work.

@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bbsh.llamachat.helpers.GenerationStats
+import com.bbsh.llamachat.helpers.LlamaChatEngine
 import com.bbsh.llamachat.helpers.MemoryStats
 import com.bbsh.llamachat.ui.theme.AccentGradient
 import com.bbsh.llamachat.ui.theme.OnAccent
@@ -181,10 +182,20 @@ private fun AssistantRow(showAvatar: Boolean, modifier: Modifier, content: @Comp
 }
 
 @Composable
-internal fun AssistantBubble(text: String, showAvatar: Boolean, modifier: Modifier = Modifier) {
+internal fun AssistantBubble(text: String, showAvatar: Boolean, truncated: Boolean, modifier: Modifier = Modifier) {
     AssistantRow(showAvatar, modifier) {
-        SelectionContainer {
-            Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+        Column {
+            SelectionContainer {
+                Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+            }
+            if (truncated) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Cut off at the reply limit (${formatCount(LlamaChatEngine.MAX_TOKENS)} tokens)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
         }
     }
 }
@@ -237,15 +248,19 @@ private fun TypingDots() {
 }
 
 @Composable
-internal fun SystemNote(text: String, modifier: Modifier = Modifier) {
+internal fun SystemNote(text: String, isError: Boolean, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Text(
             text,
             style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (isError) colors.error else colors.onSurfaceVariant,
             textAlign = TextAlign.Center,
             modifier = Modifier
-                .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(50))
+                .background(
+                    if (isError) colors.error.copy(alpha = 0.12f) else colors.surfaceContainerLow,
+                    RoundedCornerShape(14.dp),
+                )
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }
@@ -259,8 +274,10 @@ internal fun StatsPanel(state: ChatUiState, memory: MemoryStats?, modifier: Modi
     val reply = when {
         state.isGenerating && gen == null -> "reading…"
         gen == null -> "–"
-        else -> "${formatCount(gen.promptTokens)} in · ${formatCount(gen.generatedTokens)} out"
+        else -> "${formatCount(gen.newPromptTokens)} in · ${formatCount(gen.generatedTokens)} out"
     }
+    // Earlier turns kept in the KV cache: not processed again for this reply.
+    val cached = gen?.let { "${formatCount(it.reusedTokens)} tok" } ?: "–"
     val ram = when {
         memory == null -> "–"
         memory.appBytes < 0 -> "${formatBytes(memory.deviceAvailableBytes)} free"
@@ -280,6 +297,7 @@ internal fun StatsPanel(state: ChatUiState, memory: MemoryStats?, modifier: Modi
             ) {
                 Stat("SPEED", speed)
                 Stat(if (state.isGenerating || gen == null) "REPLY" else "LAST REPLY", reply)
+                Stat("CACHED", cached)
                 Stat("SESSION", "${formatCount(state.sessionTokensLive)} tok")
                 Stat("RAM", ram)
             }

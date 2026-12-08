@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
                     memory = memory,
                     onLoadModel = { pickModel.launch(arrayOf("*/*")) },
                     onSend = viewModel::sendMessage,
+                    onNewChat = viewModel::startNewChat,
                 )
             }
         }

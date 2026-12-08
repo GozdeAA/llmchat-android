@@ -1,6 +1,5 @@
 package com.bbsh.llamachat.ui.chat
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,12 +21,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -60,35 +62,38 @@ fun ChatScreen(
     memory: MemoryStats?,
     onLoadModel: () -> Unit,
     onSend: (String) -> Unit,
+    onNewChat: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
-    ) {
-        ChatTopBar(state, onLoadModel)
+    // Surface also sets the default text color (onBackground); without it, text with no
+    // explicit color is drawn black.
+    Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            Modifier
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            ChatTopBar(state, onLoadModel, onNewChat)
 
-        Box(Modifier.weight(1f)) {
-            if (state.messages.isEmpty()) {
-                EmptyState(canLoadModel = state.canLoadModel, onLoadModel = onLoadModel)
-            } else {
-                MessageList(state)
+            Box(Modifier.weight(1f)) {
+                if (state.messages.isEmpty()) {
+                    EmptyState(state, onLoadModel = onLoadModel)
+                } else {
+                    MessageList(state)
+                }
             }
-        }
 
-        if (state.messages.isNotEmpty()) {
-            StatsPanel(state, memory, Modifier.padding(horizontal = 12.dp))
+            if (state.messages.isNotEmpty()) {
+                StatsPanel(state, memory, Modifier.padding(horizontal = 12.dp))
+            }
+            Composer(state, onSend)
         }
-        Composer(state, onSend)
     }
 }
 
 @Composable
-private fun ChatTopBar(state: ChatUiState, onLoadModel: () -> Unit) {
+private fun ChatTopBar(state: ChatUiState, onLoadModel: () -> Unit, onNewChat: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -101,7 +106,12 @@ private fun ChatTopBar(state: ChatUiState, onLoadModel: () -> Unit) {
             Text("LLaMA Chat", style = MaterialTheme.typography.titleMedium)
             ModelStatus(state)
         }
-        Spacer(Modifier.width(8.dp))
+        if (state.isModelLoaded) {
+            IconButton(onClick = onNewChat, enabled = state.canStartNewChat) {
+                Icon(Icons.Filled.Edit, contentDescription = "New chat")
+            }
+        }
+        Spacer(Modifier.width(4.dp))
         FilledTonalButton(
             onClick = onLoadModel,
             enabled = state.canLoadModel,
@@ -145,7 +155,8 @@ private fun ModelStatus(state: ChatUiState) {
 }
 
 @Composable
-private fun EmptyState(canLoadModel: Boolean, onLoadModel: () -> Unit) {
+private fun EmptyState(state: ChatUiState, onLoadModel: () -> Unit) {
+    val ready = state.isModelLoaded
     Column(
         Modifier
             .fillMaxSize()
@@ -156,20 +167,23 @@ private fun EmptyState(canLoadModel: Boolean, onLoadModel: () -> Unit) {
         LlamaLogo(size = 84.dp)
         Spacer(Modifier.height(24.dp))
         Text(
-            "Chat with a local LLM",
+            if (ready) "What's on your mind?" else "Chat with a local LLM",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Pick a GGUF model from your device. Everything runs offline, right on this phone.",
+            if (ready) "${state.modelName ?: "The model"} is loaded. Send a message to start a new chat."
+            else "Pick a GGUF model from your device. Everything runs offline, right on this phone.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(28.dp))
-        GradientButton(text = "Load model", enabled = canLoadModel, onClick = onLoadModel)
+        if (!ready) {
+            Spacer(Modifier.height(28.dp))
+            GradientButton(text = "Load model", enabled = state.canLoadModel, onClick = onLoadModel)
+        }
     }
 }
 
@@ -213,8 +227,13 @@ private fun MessageList(state: ChatUiState) {
                 .padding(top = if (index == 0) 0.dp else if (sameAsPrevious) 4.dp else 14.dp)
             when (message.sender) {
                 ChatMessage.Sender.USER -> UserBubble(message.text, itemModifier)
-                ChatMessage.Sender.ASSISTANT -> AssistantBubble(message.text, showAvatar = !sameAsPrevious, itemModifier)
-                ChatMessage.Sender.SYSTEM -> SystemNote(message.text, itemModifier)
+                ChatMessage.Sender.ASSISTANT -> AssistantBubble(
+                    message.text,
+                    showAvatar = !sameAsPrevious,
+                    truncated = message.isTruncated,
+                    modifier = itemModifier,
+                )
+                ChatMessage.Sender.SYSTEM -> SystemNote(message.text, message.isError, itemModifier)
             }
         }
     }
@@ -296,12 +315,15 @@ private fun ChatScreenPreview() {
                 modelName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
                 isBusy = true,
                 isGenerating = true,
-                generation = GenerationStats(promptTokens = 64, generatedTokens = 37, contextSize = 2048, tokensPerSecond = 14.2),
+                generation = GenerationStats(
+                    promptTokens = 164, reusedTokens = 140, generatedTokens = 37, contextSize = 4096, tokensPerSecond = 14.2,
+                ),
                 sessionTokens = 412,
             ),
             memory = MemoryStats(appBytes = 1_350_000_000, deviceAvailableBytes = 3_100_000_000, deviceTotalBytes = 8_000_000_000),
             onLoadModel = {},
             onSend = {},
+            onNewChat = {},
         )
     }
 }
@@ -310,6 +332,6 @@ private fun ChatScreenPreview() {
 @Composable
 private fun EmptyChatScreenPreview() {
     LlamaChatTheme {
-        ChatScreen(state = ChatUiState(), memory = null, onLoadModel = {}, onSend = {})
+        ChatScreen(state = ChatUiState(), memory = null, onLoadModel = {}, onSend = {}, onNewChat = {})
     }
 }

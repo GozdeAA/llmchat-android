@@ -6,6 +6,8 @@ LlamaChat is an Android chat app that runs large language models (LLMs) **entire
 
 - Load any llama.cpp-compatible `.gguf` model through the system file picker
 - Use the model's own chat template, with a fallback to ChatML when the model has no template or llama.cpp does not support it
+- Remember the conversation: earlier turns stay in the KV cache, so only the new message is processed; the oldest messages are dropped when the context fills up
+- Sample with temperature, top-k, top-p and a repetition penalty
 - Run every native (C++) call in order on one dedicated thread, so the UI never freezes and the llama context is never used by two jobs at once
 - Keep the loaded model across configuration changes such as screen rotation (it lives in a `ViewModel`)
 - Keep llama.cpp out of the repository: CMake `FetchContent` downloads it at build time
@@ -67,9 +69,10 @@ MainActivity  ──(StateFlow<ChatUiState>)──  ChatViewModel
 
 **`MainActivity`** / **`ChatScreen`**: The UI is Jetpack Compose (Material 3, always dark). `MainActivity` holds no chat or model state of its own: it collects `ChatViewModel.state` and `memory` with `collectAsStateWithLifecycle` and passes them to the stateless `ChatScreen`, which draws the chat bubbles, the live token and RAM stats, and the message composer. The "Model" button opens the system file picker through `ActivityResultContracts.OpenDocument`.
 
-**`ChatViewModel`**: Holds the app state (`messages`, `isModelLoaded`, `isBusy`) in a single `MutableStateFlow`.
+**`ChatViewModel`**: Holds the app state (`messages`, `isModelLoaded`, `isBusy`, token stats) in a single `MutableStateFlow`.
 - `loadModel(uri)`: Opens the model file in place and initializes the engine with its file descriptor. It adds a system message to the chat at each step, including how long loading took.
-- `sendMessage(text)`: Adds the user message, waits for the engine's reply, and adds the reply as an assistant message.
+- `sendMessage(text)`: Adds the user message, waits for the engine's reply, and adds the reply as an assistant message (marked if it was cut off). Errors, such as a message too long for the context, become system notes.
+- `startNewChat()`: Clears the messages and the engine's conversation; the model stays loaded.
 - `isBusy` is `true` while any work is running. During that time the send and load buttons are disabled.
 - `onCleared()` calls `engine.close()` to free native memory.
 
@@ -176,13 +179,16 @@ Native objects (`llama_model*`, `llama_context*`, `llama_batch_ext*`, `llama_sam
 | `backend_init()` / `backend_free()` | `llama_backend_init` / `llama_backend_free` | Starts / shuts down the backend once |
 | `log_to_android()` | `llama_log_set` | Sends llama.cpp logs to Logcat |
 | `load_model_fd(fd)` | `llama_model_load_from_file_ptr` | Loads a GGUF model from a file descriptor (dup'ed; closed in `free_model`); throws `IllegalStateException` on failure |
-| `new_context(model)` | `llama_init_from_model` | `n_ctx = 2048`, `n_batch = 512`, threads = `cores − 2` (clamped to 1–8) |
+| `new_context(model, nCtx)` | `llama_init_from_model` | `n_ctx` as asked (capped at the model's training context), `n_batch = 512`, threads = `cores − 2` (clamped to 1–8) |
 | `new_batch(ctx)` | `llama_batch_ext_init` | Batch whose capacity is the context's `n_batch` |
-| `new_sampler()` | `llama_sampler_chain_init` + `llama_sampler_init_greedy` | Greedy sampling (always the most likely token) |
-| `format_chat(model, system, user)` | `llama_model_chat_template` + `llama_chat_apply_template` | Formats the messages with the model's template; uses `chatml` if there is none or it is unsupported |
-| `completion_init(ctx, batch, prompt, formatChat, maxTokens)` | `common_tokenize` + `llama_process` | Tokenizes and processes the prompt; returns the prompt token count, or `-1` on error |
+| `new_sampler(model, temperature, topK, topP, repeatPenalty, repeatLastN)` | `llama_sampler_chain_init` + `top_k` → `penalties` → `top_p` → `temp` → `dist` | Sampler chain; greedy if `temperature <= 0` |
+| `reset_sampler(sampler)` | `llama_sampler_reset` | Clears the repetition penalty's token history before each reply |
+| `format_chat(model, system, roles, contents)` | `llama_model_chat_template` + `llama_chat_apply_template` | Formats the whole conversation with the model's template; uses `chatml` if there is none or it is unsupported |
+| `count_tokens(ctx, prompt)` | `common_tokenize` | Token count of a formatted prompt (used to fit the chat into the context) |
+| `completion_init(ctx, batch, prompt, maxTokens)` | `common_tokenize` + `llama_memory_seq_rm` + `llama_process` | Keeps the part of the KV cache that matches the prompt, processes only the rest; returns the prompt token count, or `-1` on error |
+| `n_reused(ctx)` | – | Prompt tokens the last `completion_init` took from the KV cache |
 | `completion_loop(ctx, batch, sampler, endPos, counter)` | `llama_sampler_sample` + `llama_process` | Generates one token and returns its text; returns `null` when done |
-| `kv_cache_clear(ctx)` | `llama_memory_clear` | Clears the KV cache |
+| `kv_cache_clear(ctx)` | `llama_memory_clear` | Clears the KV cache (new chat) |
 | `free_model` / `free_context` / `free_batch` / `free_sampler` | matching `*_free` | Frees native memory |
 
 ## Life of a message
@@ -194,16 +200,16 @@ Native objects (`llama_model*`, `llama_context*`, `llama_batch_ext*`, `llama_sam
    3. The ViewModel closes its descriptor; the native side keeps its own duplicate until `free_model`.
 
 2. **Sending a message** (`LlamaChatEngine.sendMessage`)
-   1. **Formatting:** `format_chat` puts the system prompt (`"You are a helpful assistant."`) and the user message into the model's chat template. It ends with the start of the assistant turn, so the model answers next.
-   2. **Reset:** `kv_cache_clear` is called. Every message starts from scratch, so the model **does not remember earlier messages**. Each question stands alone.
-   3. **Prompt processing:** `completion_init` tokenizes the prompt and parses special tokens (such as `<|im_start|>`). It checks that prompt + `MAX_TOKENS` fits in `n_ctx` (2048), then processes the prompt with `llama_process` in chunks of `n_batch`. Logits are requested only for the last token.
-   4. **Generation loop:** Kotlin calls `completion_loop` up to `MAX_TOKENS` (512) times. On each call:
+   1. **History:** The engine keeps the conversation (alternating user and assistant turns) and appends the new user message.
+   2. **Fitting and formatting:** `format_chat` puts the system prompt (`"You are a helpful assistant."`) and the whole conversation into the model's chat template, ending with the start of the assistant turn. If `count_tokens` says it does not fit in `n_ctx − MAX_TOKENS`, the oldest user/assistant pairs are left out, down to three quarters of that budget so the next turns fit too. If the new message alone is too long, `PromptTooLongException` is thrown and nothing is sent.
+   3. **Prompt processing:** `completion_init` tokenizes the prompt and parses special tokens (such as `<|eot_id|>`). It finds how much of the prompt is already in the KV cache (the earlier turns). If old messages were dropped, the kept ones are still in the cache further back: they are found (`find_shifted_match`), the dropped tokens are removed and the kept ones shifted back into place (`llama_memory_seq_rm` + `llama_memory_seq_add`), so they are not processed again. The rest of the cache is removed, and only the new part is processed with `llama_process` in chunks of `n_batch`. Logits are requested only for the last token.
+   4. **Generation loop:** Kotlin resets the sampler, then calls `completion_loop` up to `MAX_TOKENS` (1024) times. On each call:
       - The sampler picks the next token.
       - If the token is end-of-generation (EOG), or the position has reached `endPos`, it returns `null` and the loop ends.
       - The token is turned into text. A multi-byte UTF-8 character (accented letters, emoji and so on) can be split across several tokens, so the pieces are collected in `cached_token_chars` and sent to Kotlin only once they form valid UTF-8.
-      - The new token is added to the batch at the current position and processed with `llama_process`.
+      - The new token is added to the batch at the current position and processed with `llama_process`, so it is in the KV cache for the next turn.
       - The position counter lives in the Kotlin `intCounter` object. The C++ code reads it with `getValue()` and increments it with `inc()` over JNI.
-   5. The pieces are joined, trimmed, and returned to the ViewModel.
+   5. The pieces are joined, trimmed, added to the history, and returned to the ViewModel with whether the reply hit `MAX_TOKENS` (shown as cut off) and how many old messages were dropped.
 
 3. **Shutting down** (`ChatViewModel.onCleared` → `LlamaChatEngine.close`)
    A running generation stops at the next token. Then the sampler, batch, context and model are freed in that order, `backend_free` is called, and the executor shuts down.
@@ -224,8 +230,8 @@ Or open the project in Android Studio and press **Run**.
 ### Usage
 
 1. Download a `.gguf` model to your phone. Small, quantized models work best on mobile devices (for example 0.5B–3B parameters, `Q4_K_M`). You can find many GGUF models on Hugging Face.
-2. In the app, tap **Load Model** and pick the file.
-3. When you see "Model loaded and ready!", type a message and tap **Send**.
+2. In the app, tap **Load model** and pick the file.
+3. When you see "Model loaded and ready!", type a message and tap send. The pencil icon in the top bar starts a new chat.
 
 ### Performance logs
 
@@ -243,20 +249,19 @@ adb logcat -s LlamaChatEngine ModelFileHelper ChatViewModel llama-android.cpp
 
 | Value | Location | Default |
 |---|---|---|
-| Context size (`n_ctx`) | `llama-android.cpp` → `new_context` | 2048 |
+| Context size (`n_ctx`) | `LlamaChatEngine.CONTEXT_SIZE` | 4096 |
 | Batch size (`n_batch`) | `llama-android.cpp` → `new_context` | 512 |
 | Thread count | `llama-android.cpp` → `new_context` | `cores − 2`, clamped to 1–8 |
-| Sampling method | `llama-android.cpp` → `new_sampler` | Greedy |
-| Max tokens per reply | `LlamaChatEngine.MAX_TOKENS` | 512 |
+| Sampling | `LlamaChatEngine.TEMPERATURE` / `TOP_K` / `TOP_P` / `REPEAT_PENALTY` / `REPEAT_LAST_N` | 0.6 / 40 / 0.9 / 1.1 / 64 |
+| Max tokens per reply | `LlamaChatEngine.MAX_TOKENS` | 1024 |
 | System prompt | `LlamaChatEngine.SYSTEM_PROMPT` | `"You are a helpful assistant."` |
 | llama.cpp version | `CMakeLists.txt` → `GIT_TAG` | `b13030` |
 
-> If `prompt tokens + MAX_TOKENS` exceeds `n_ctx`, `completion_init` returns `-1` and the reply is empty.
+> What these values mean, for someone new to them: [docs/llm-basics.md](docs/llm-basics.md).
 
 ## Known limitations
 
-- **No chat history:** The KV cache is cleared for every message, and only the latest user message is sent to the model.
+- **Context shift is an approximation:** When old messages are dropped, the kept messages are shifted in the KV cache rather than processed again; their cached keys and values still carry a trace of the dropped ones. Models whose memory cannot shift fall back to processing them again.
 - **No streaming:** The reply is generated token by token, but the UI shows it all at once when generation finishes.
-- **Greedy sampling:** Temperature, top-k and top-p are not used, so replies are deterministic and can get repetitive.
-- **Storage:** The picked model is copied into `filesDir` and stays there, so a large model can take up twice the space on the device.
+- **Fixed settings:** Sampling and context values are constants; there is no settings screen.
 - **CPU only:** No GPU backend (Vulkan/OpenCL) is enabled.
