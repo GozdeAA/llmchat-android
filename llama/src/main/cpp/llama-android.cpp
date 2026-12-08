@@ -163,6 +163,12 @@ Java_com_bbsh_llamachat_helpers_LlamaBridge_new_1context(JNIEnv *env, jobject, j
 }
 
 extern "C"
+JNIEXPORT jint JNICALL
+Java_com_bbsh_llamachat_helpers_LlamaBridge_n_1ctx(JNIEnv *, jobject, jlong context) {
+    return (jint) llama_n_ctx(reinterpret_cast<llama_context *>(context));
+}
+
+extern "C"
 JNIEXPORT void JNICALL
 Java_com_bbsh_llamachat_helpers_LlamaBridge_free_1context(JNIEnv *, jobject, jlong context) {
     llama_free(reinterpret_cast<llama_context *>(context));

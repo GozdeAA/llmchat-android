@@ -13,6 +13,8 @@ object LlamaBridge {
     // Loads from an open file descriptor (dup'ed natively; the caller may close its own).
     external fun load_model_fd(fd: Int): Long
     external fun new_context(modelPtr: Long): Long
+    // Context window size in tokens (prompt + generated must fit in it).
+    external fun n_ctx(ctxPtr: Long): Int
     external fun free_model(modelPtr: Long)
     external fun free_context(ctxPtr: Long)
     external fun backend_free()

@@ -7,6 +7,17 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.Executors
 
+/** Token usage of the reply being generated (or the last one). */
+data class GenerationStats(
+    val promptTokens: Int,
+    val generatedTokens: Int,
+    val contextSize: Int,
+    /** Generation speed so far; 0 until the first token. */
+    val tokensPerSecond: Double,
+) {
+    val totalTokens: Int get() = promptTokens + generatedTokens
+}
+
 /**
  * All native calls run on one dedicated thread, in order. The llama context is not
  * thread-safe, and this also guarantees [close] frees native memory only after any
@@ -25,6 +36,7 @@ class LlamaChatEngine {
     private var ctxPtr: Long = 0
     private var batchPtr: Long = 0
     private var samplerPtr: Long = 0
+    private var contextSize = 0
     private var intCounter = object {
         var i = 0
         fun getValue(): Int = i
@@ -48,13 +60,21 @@ class LlamaChatEngine {
         modelPtr = LlamaBridge.load_model_fd(fd)
         val t1 = SystemClock.elapsedRealtime()
         ctxPtr = LlamaBridge.new_context(modelPtr)
+        contextSize = LlamaBridge.n_ctx(ctxPtr)
         batchPtr = LlamaBridge.new_batch(ctxPtr)
         samplerPtr = LlamaBridge.new_sampler()
         val t2 = SystemClock.elapsedRealtime()
         Log.i(TAG, "Model loaded in ${t1 - t0} ms, context created in ${t2 - t1} ms")
     }
 
-    suspend fun sendMessage(message: String): String = withContext(dispatcher) {
+    /**
+     * [onProgress] runs on the engine thread: once the prompt is decoded, then after every
+     * generated token. Keep it cheap; it delays the next token.
+     */
+    suspend fun sendMessage(
+        message: String,
+        onProgress: (GenerationStats) -> Unit = {},
+    ): String = withContext(dispatcher) {
         // Wrap the message in the model's chat template; parse special tokens like <|im_start|>.
         val prompt = LlamaBridge.format_chat(modelPtr, SYSTEM_PROMPT, message)
             ?: return@withContext ""
@@ -69,6 +89,15 @@ class LlamaChatEngine {
         // completion_loop stops when n_cur reaches this absolute position.
         val endPos = promptTokens + MAX_TOKENS
 
+        fun reportProgress() {
+            // Counted by position, so tokens held back as partial UTF-8 are included.
+            val generated = intCounter.i - promptTokens
+            val ms = SystemClock.elapsedRealtime() - tPrompt
+            val speed = if (ms > 0) generated * 1000.0 / ms else 0.0
+            onProgress(GenerationStats(promptTokens, generated, contextSize, speed))
+        }
+        reportProgress()
+
         val sb = StringBuilder()
         var tFirstToken = 0L
         for (i in 0 until MAX_TOKENS) {
@@ -77,6 +106,7 @@ class LlamaChatEngine {
                 ?: break
             if (tFirstToken == 0L) tFirstToken = SystemClock.elapsedRealtime()
             sb.append(token)
+            reportProgress()
         }
         val tEnd = SystemClock.elapsedRealtime()
 
@@ -122,6 +152,7 @@ class LlamaChatEngine {
         if (ctxPtr != 0L) LlamaBridge.free_context(ctxPtr)
         if (modelPtr != 0L) LlamaBridge.free_model(modelPtr)
         samplerPtr = 0; batchPtr = 0; ctxPtr = 0; modelPtr = 0
+        contextSize = 0
     }
 
     companion object {

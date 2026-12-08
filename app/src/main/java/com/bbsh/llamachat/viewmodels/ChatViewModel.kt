@@ -6,12 +6,21 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.bbsh.llamachat.helpers.GenerationStats
 import com.bbsh.llamachat.helpers.LlamaChatEngine
+import com.bbsh.llamachat.helpers.MemoryMonitor
+import com.bbsh.llamachat.helpers.MemoryStats
 import com.bbsh.llamachat.helpers.ModelFileHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -25,9 +34,18 @@ data class ChatUiState(
     val isModelLoaded: Boolean = false,
     // A load or generation is running; the engine does one thing at a time.
     val isBusy: Boolean = false,
+    val isGenerating: Boolean = false,
+    // The reply in progress, or the last one; null while its prompt is being decoded.
+    val generation: GenerationStats? = null,
+    // Tokens of finished replies (prompt + generated) since the model was loaded.
+    val sessionTokens: Int = 0,
 ) {
     val canSend: Boolean get() = isModelLoaded && !isBusy
     val canLoadModel: Boolean get() = !isBusy
+
+    /** Includes the reply in progress. */
+    val sessionTokensLive: Int
+        get() = sessionTokens + if (isGenerating) generation?.totalTokens ?: 0 else 0
 }
 
 /**
@@ -39,12 +57,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val engine = LlamaChatEngine()
     private val modelFiles = ModelFileHelper(application)
 
+    private val memoryMonitor = MemoryMonitor(application)
+
     private val _state = MutableStateFlow(ChatUiState())
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
+    /** Polled only while the UI collects it (stops 5 s after the screen goes away). */
+    val memory: StateFlow<MemoryStats?> = flow {
+        while (true) {
+            emit(memoryMonitor.read())
+            delay(MEMORY_POLL_MS)
+        }
+    }.flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     fun loadModel(uri: Uri) {
         if (!_state.value.canLoadModel) return
-        _state.update { it.copy(isBusy = true, isModelLoaded = false) }
+        _state.update { it.copy(isBusy = true, isModelLoaded = false, generation = null, sessionTokens = 0) }
 
         viewModelScope.launch {
             try {
@@ -72,12 +101,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(text: String) {
         val input = text.trim()
         if (input.isEmpty() || !_state.value.canSend) return
-        _state.update { it.copy(isBusy = true) }
+        _state.update { it.copy(isBusy = true, isGenerating = true, generation = null) }
         addMessage(ChatMessage.Sender.USER, input)
 
         viewModelScope.launch {
             try {
-                val reply = engine.sendMessage(input)            // engine thread
+                val reply = engine.sendMessage(input) { stats ->  // engine thread
+                    _state.update { it.copy(generation = stats) }
+                }
                 addMessage(ChatMessage.Sender.ASSISTANT, reply)
             } catch (e: CancellationException) {
                 throw e
@@ -85,7 +116,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 Log.e(TAG, "Generation failed", e)
                 addMessage(ChatMessage.Sender.SYSTEM, "Generation failed: ${e.message}")
             } finally {
-                _state.update { it.copy(isBusy = false) }
+                // One update, so the reply is never counted twice in sessionTokensLive.
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        isGenerating = false,
+                        sessionTokens = it.sessionTokens + (it.generation?.totalTokens ?: 0),
+                    )
+                }
             }
         }
     }
@@ -101,5 +139,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val TAG = "ChatViewModel"
+        const val MEMORY_POLL_MS = 1_000L
     }
 }
