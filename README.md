@@ -26,7 +26,10 @@ LlamaChat is an Android chat app that runs large language models (LLMs) **entire
 llamachat/
 ├── app/                                   # Android application (Kotlin)
 │   └── src/main/java/com/bbsh/llamachat/
-│       ├── MainActivity.kt                # UI: renders the state
+│       ├── MainActivity.kt                # Hosts the Compose UI, file picker
+│       ├── ui/
+│       │   ├── theme/Theme.kt             # Dark Material 3 theme (always dark)
+│       │   └── chat/                      # Jetpack Compose chat screen and components
 │       ├── viewmodels/ChatViewModel.kt    # UI state, model loading and message flow
 │       └── helpers/
 │           ├── LlamaBridge.kt             # JNI declarations (external fun)
@@ -62,7 +65,7 @@ MainActivity  ──(StateFlow<ChatUiState>)──  ChatViewModel
 
 ### Layers
 
-**`MainActivity`**: Only renders. It holds no chat or model state of its own. It collects `ChatViewModel.state` with `repeatOnLifecycle(STARTED)`, and for each `ChatUiState` it updates the transcript and enables or disables the buttons. The "Load Model" button opens the system file picker through `ActivityResultContracts.OpenDocument`.
+**`MainActivity`** / **`ChatScreen`**: The UI is Jetpack Compose (Material 3, always dark). `MainActivity` holds no chat or model state of its own: it collects `ChatViewModel.state` and `memory` with `collectAsStateWithLifecycle` and passes them to the stateless `ChatScreen`, which draws the chat bubbles, the live token and RAM stats, and the message composer. The "Model" button opens the system file picker through `ActivityResultContracts.OpenDocument`.
 
 **`ChatViewModel`**: Holds the app state (`messages`, `isModelLoaded`, `isBusy`) in a single `MutableStateFlow`.
 - `loadModel(uri)`: Opens the model file in place and initializes the engine with its file descriptor. It adds a system message to the chat at each step, including how long loading took.

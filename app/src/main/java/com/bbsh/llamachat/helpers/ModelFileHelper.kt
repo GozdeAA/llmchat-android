@@ -76,6 +76,16 @@ class ModelFileHelper(context: Context) {
             }
     }
 
+    /** The file name the provider shows for [uri], e.g. "qwen2.5-0.5b-q4_k_m.gguf". */
+    suspend fun displayName(uri: Uri): String? = withContext(Dispatchers.IO) {
+        try {
+            getFileName(uri)
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot read name of $uri", e)
+            null
+        }
+    }
+
     private fun getFileName(uri: Uri): String? {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)

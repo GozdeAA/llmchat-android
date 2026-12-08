@@ -32,6 +32,8 @@ data class ChatMessage(val sender: Sender, val text: String) {
 data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val isModelLoaded: Boolean = false,
+    // File name of the loaded (or loading) model, if the provider gives one.
+    val modelName: String? = null,
     // A load or generation is running; the engine does one thing at a time.
     val isBusy: Boolean = false,
     val isGenerating: Boolean = false,
@@ -73,11 +75,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadModel(uri: Uri) {
         if (!_state.value.canLoadModel) return
-        _state.update { it.copy(isBusy = true, isModelLoaded = false, generation = null, sessionTokens = 0) }
+        _state.update { it.copy(isBusy = true, isModelLoaded = false, modelName = null, generation = null, sessionTokens = 0) }
 
         viewModelScope.launch {
             try {
-                addMessage(ChatMessage.Sender.SYSTEM, "Loading model...")
+                val name = modelFiles.displayName(uri)
+                _state.update { it.copy(modelName = name) }
+                addMessage(ChatMessage.Sender.SYSTEM, "Loading ${name ?: "model"}…")
                 val start = SystemClock.elapsedRealtime()
                 // Opened in place (no copy); native code keeps its own duplicate of the fd.
                 modelFiles.open(uri).use { pfd ->                // IO dispatcher
@@ -91,6 +95,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Model load failed", e)
+                _state.update { it.copy(modelName = null) }
                 addMessage(ChatMessage.Sender.SYSTEM, "Model load failed: ${e.message}")
             } finally {
                 _state.update { it.copy(isBusy = false) }
