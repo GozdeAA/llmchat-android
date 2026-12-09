@@ -1,5 +1,7 @@
 package com.bbsh.llamachat.ui.chat
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +43,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -76,7 +82,11 @@ fun ChatScreen(
         ) {
             ChatTopBar(state, onLoadModel, onNewChat)
 
-            Box(Modifier.weight(1f)) {
+            Box(
+                Modifier
+                    .weight(1f)
+                    .dismissKeyboardOnTouch(),
+            ) {
                 if (state.messages.isEmpty()) {
                     EmptyState(state, onLoadModel = onLoadModel)
                 } else {
@@ -88,6 +98,24 @@ fun ChatScreen(
                 StatsPanel(state, memory, Modifier.padding(horizontal = 12.dp))
             }
             Composer(state, onSend)
+        }
+    }
+}
+
+/**
+ * Hides the keyboard when a touch in this area ends (a tap, or the end of a scroll).
+ * Watches in the Initial pass without consuming, so taps, scrolling and text selection
+ * inside still work.
+ */
+private fun Modifier.dismissKeyboardOnTouch(): Modifier = composed {
+    val focusManager = LocalFocusManager.current
+    pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+            } while (event.changes.any { it.pressed })
+            focusManager.clearFocus()
         }
     }
 }
